@@ -1,8 +1,24 @@
 using CodexConversationRepairer;
+using System.Text.Json;
+
+if (args.Length == 2 && args[0] == "--inspect" && Guid.TryParse(args[1], out _))
+{
+    var inspectBridge = new CodexDesktopBridge();
+    var state = await inspectBridge.InspectThreadAsync(args[1]);
+    if (state is null)
+    {
+        Console.Error.WriteLine("LIVE_INSPECT_FAILED：任务当前不在可见侧栏中");
+        return 1;
+    }
+
+    Console.WriteLine("LIVE_INSPECT_OK");
+    Console.WriteLine(JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }));
+    return 0;
+}
 
 if (args.Length != 1 || !Guid.TryParse(args[0], out _))
 {
-    Console.Error.WriteLine("用法：CodexConversationRepairer.LiveSmoke <任务ID>");
+    Console.Error.WriteLine("用法：CodexConversationRepairer.LiveSmoke <任务ID> | --inspect <任务ID>");
     return 2;
 }
 
@@ -16,36 +32,10 @@ if (thread is null)
     return 1;
 }
 
-var stateStore = new CodexStateStore(paths);
-var before = stateStore.ReadThread(threadId);
 var bridge = new CodexDesktopBridge();
 var probe = await bridge.ProbeAsync();
-if (!before.Archived)
-{
-    var desktopState = await bridge.InspectThreadAsync(threadId);
-    if (desktopState is null || desktopState.IsActive || desktopState.IsBusy || desktopState.IsRunning)
-    {
-        Console.WriteLine("LIVE_PROBE_OK");
-        Console.WriteLine("LIVE_MUTATION_SKIPPED_UNSAFE");
-        Console.WriteLine(probe.ModuleUrl);
-        Console.WriteLine(probe.SenderExport);
-        return 0;
-    }
-}
-
-var repairService = new HotRepairService(paths, bridge);
-var result = await repairService.RepairAsync(
-    thread,
-    PathUtilities.NormalizeDisplayPath(before.Cwd),
-    repairMetadata: false);
-var after = stateStore.ReadThread(threadId);
-if (after.Archived != before.Archived || !PathUtilities.PathsEqual(after.Cwd, before.Cwd))
-{
-    Console.Error.WriteLine("LIVE_SMOKE_FAILED：最终状态与修复前不一致");
-    return 1;
-}
-
-Console.WriteLine("LIVE_SMOKE_OK");
-Console.WriteLine(result.BackupDirectory);
+var desktopState = await bridge.InspectThreadAsync(threadId);
+Console.WriteLine("LIVE_PROBE_OK");
+Console.WriteLine(desktopState is null ? "THREAD_NOT_VISIBLE" : JsonSerializer.Serialize(desktopState));
 Console.WriteLine(probe.ModuleUrl);
 return 0;

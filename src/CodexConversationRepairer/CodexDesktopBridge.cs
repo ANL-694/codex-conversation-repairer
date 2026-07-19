@@ -14,16 +14,6 @@ public interface ICodexDesktopBridge
     Task<DesktopThreadState?> InspectThreadAsync(
         string threadId,
         CancellationToken cancellationToken = default);
-
-    Task<DesktopRefreshResult> RefreshThreadAsync(
-        string threadId,
-        bool originalArchived,
-        CancellationToken cancellationToken = default);
-
-    Task SetArchivedStateAsync(
-        string threadId,
-        bool archived,
-        CancellationToken cancellationToken = default);
 }
 
 public sealed class CodexDesktopBridge : ICodexDesktopBridge
@@ -60,163 +50,6 @@ public sealed class CodexDesktopBridge : ICodexDesktopBridge
         return states.GetValueOrDefault(threadId);
     }
 
-    public async Task<DesktopRefreshResult> RefreshThreadAsync(
-        string threadId,
-        bool originalArchived,
-        CancellationToken cancellationToken = default)
-    {
-        await using var session = await OpenSessionAsync(cancellationToken);
-        var sender = await session.FindRequestSenderAsync(cancellationToken);
-        var moduleUrl = JsonSerializer.Serialize(sender.ModuleUrl);
-        var senderExport = JsonSerializer.Serialize(sender.ExportName);
-        var serializedThreadId = JsonSerializer.Serialize(threadId);
-        var archivedValue = originalArchived ? "true" : "false";
-        var expression = $$"""
-            (async () => {
-              const module = await import({{moduleUrl}});
-              const send = module[{{senderExport}}];
-              if (typeof send !== "function") {
-                throw new Error("Codex request sender export is unavailable");
-              }
-              const threadId = {{serializedThreadId}};
-              const originalArchived = {{archivedValue}};
-              const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-              let primaryError = "";
-              let oppositeApplied = false;
-              let finalApplied = false;
-              try {
-                if (originalArchived) {
-                  await send("unarchive-conversation", {
-                    hostId: "local",
-                    conversationId: threadId,
-                    restorePinnedPosition: true,
-                  });
-                  oppositeApplied = true;
-                  await delay(500);
-                  await send("hydrate-background-threads", { hostId: "local", threadIds: [threadId] });
-                  await send("archive-conversation", {
-                    hostId: "local",
-                    conversationId: threadId,
-                    source: "dynamic_tool",
-                  });
-                  finalApplied = true;
-                } else {
-                  await send("hydrate-background-threads", { hostId: "local", threadIds: [threadId] });
-                  await send("archive-conversation", {
-                    hostId: "local",
-                    conversationId: threadId,
-                    source: "dynamic_tool",
-                  });
-                  oppositeApplied = true;
-                  await delay(500);
-                  await send("unarchive-conversation", {
-                    hostId: "local",
-                    conversationId: threadId,
-                    restorePinnedPosition: true,
-                  });
-                  finalApplied = true;
-                }
-              } catch (error) {
-                primaryError = String(error?.stack || error);
-              }
-
-              let restoreError = "";
-              for (let attempt = 0; oppositeApplied && !finalApplied && attempt < 3; attempt += 1) {
-                try {
-                  if (originalArchived) {
-                    await send("archive-conversation", {
-                      hostId: "local",
-                      conversationId: threadId,
-                      source: "dynamic_tool",
-                    });
-                  } else {
-                    await send("unarchive-conversation", {
-                      hostId: "local",
-                      conversationId: threadId,
-                      restorePinnedPosition: true,
-                    });
-                  }
-                  restoreError = "";
-                  finalApplied = true;
-                  break;
-                } catch (error) {
-                  restoreError = String(error?.stack || error);
-                  await delay(350 * (attempt + 1));
-                }
-              }
-              await delay(900);
-              return { primaryError, restoreError };
-            })()
-            """;
-
-        var response = await session.EvaluateAsync(expression, cancellationToken);
-        var primaryError = ReadOptionalString(response, "primaryError");
-        var restoreError = ReadOptionalString(response, "restoreError");
-        if (!string.IsNullOrWhiteSpace(restoreError))
-        {
-            throw new InvalidOperationException("无法恢复任务原有归档状态：" + restoreError);
-        }
-
-        if (!string.IsNullOrWhiteSpace(primaryError))
-        {
-            throw new InvalidOperationException("Codex 桌面缓存刷新失败：" + primaryError);
-        }
-
-        var states = await InspectVisibleThreadsAsync(session, cancellationToken);
-        return new DesktopRefreshResult
-        {
-            ModuleUrl = sender.ModuleUrl,
-            SenderExport = sender.ExportName,
-            OriginalArchived = originalArchived,
-            FinalDesktopState = states.GetValueOrDefault(threadId)
-        };
-    }
-
-    public async Task SetArchivedStateAsync(
-        string threadId,
-        bool archived,
-        CancellationToken cancellationToken = default)
-    {
-        await using var session = await OpenSessionAsync(cancellationToken);
-        var sender = await session.FindRequestSenderAsync(cancellationToken);
-        var moduleUrl = JsonSerializer.Serialize(sender.ModuleUrl);
-        var senderExport = JsonSerializer.Serialize(sender.ExportName);
-        var serializedThreadId = JsonSerializer.Serialize(threadId);
-        var archivedValue = archived ? "true" : "false";
-        var expression = $$"""
-            (async () => {
-              const module = await import({{moduleUrl}});
-              const send = module[{{senderExport}}];
-              const threadId = {{serializedThreadId}};
-              if ({{archivedValue}}) {
-                await send("hydrate-background-threads", { hostId: "local", threadIds: [threadId] });
-                await send("archive-conversation", {
-                  hostId: "local",
-                  conversationId: threadId,
-                  source: "dynamic_tool",
-                });
-              } else {
-                await send("unarchive-conversation", {
-                  hostId: "local",
-                  conversationId: threadId,
-                  restorePinnedPosition: true,
-                });
-              }
-              return true;
-            })()
-            """;
-        await session.EvaluateAsync(expression, cancellationToken);
-    }
-
-    private static string? ReadOptionalString(JsonElement element, string propertyName)
-    {
-        return element.ValueKind == JsonValueKind.Object &&
-               element.TryGetProperty(propertyName, out var value) &&
-               value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
-    }
-
     private static async Task<IReadOnlyDictionary<string, DesktopThreadState>> InspectVisibleThreadsAsync(
         CdpSession session,
         CancellationToken cancellationToken)
@@ -228,9 +61,8 @@ public sealed class CodexDesktopBridge : ICodexDesktopBridge
               const id = rawId.includes(":") ? rawId.slice(rawId.lastIndexOf(":") + 1) : rawId;
               const leadingSlot = row.querySelector(".flex.w-4.shrink-0.items-center.justify-center > *")
                 || row.querySelector(".relative.flex.size-5, .relative.flex.items-center.justify-center");
-              const hasCachedError = !!leadingSlot?.querySelector('[class*="text-token-error-foreground"]')
-                || String(leadingSlot?.className || "").includes("text-token-error-foreground");
-              const isRunning = !!leadingSlot?.querySelector(".animate-spin")
+              const hasCachedError = !!row.querySelector('[class*="text-token-error-foreground"]');
+              const isRunning = !!row.querySelector(".animate-spin")
                 || !!row.querySelector('[aria-label*="停止"], [aria-label*="Stop"]');
               const hasStatusIndicator = !!leadingSlot && leadingSlot.innerHTML.trim().length > 0;
               return {

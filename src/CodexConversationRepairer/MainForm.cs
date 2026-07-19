@@ -18,7 +18,6 @@ public sealed class MainForm : Form
     private readonly CodexStateScanner _scanner;
     private readonly RepairService _repairService;
     private readonly CodexDesktopBridge _desktopBridge;
-    private readonly HotRepairService _hotRepairService;
     private readonly OnlineBackupService _manualBackupService;
     private readonly BindingList<ThreadRecord> _visibleThreads = [];
     private IReadOnlyList<ThreadRecord> _allThreads = [];
@@ -48,7 +47,6 @@ public sealed class MainForm : Form
         _scanner = new CodexStateScanner(paths);
         _repairService = new RepairService(paths);
         _desktopBridge = new CodexDesktopBridge();
-        _hotRepairService = new HotRepairService(paths, _desktopBridge);
         _manualBackupService = new OnlineBackupService(paths, new CodexStateStore(paths));
         ConfigureWindow();
         BuildLayout();
@@ -317,8 +315,9 @@ public sealed class MainForm : Form
         ConfigureSecondaryButton(browseButton);
         browseButton.Click += (_, _) => BrowseForDirectory();
         layout.Controls.Add(browseButton, 2, 1);
-        _hotRepairButton.Text = "免退出热修复";
-        ConfigurePrimaryButton(_hotRepairButton);
+        _hotRepairButton.Text = "免退出热修复（已停用）";
+        ConfigureSecondaryButton(_hotRepairButton);
+        _hotRepairButton.Enabled = false;
         _hotRepairButton.Click += async (_, _) => await HotRepairSelectedAsync();
         layout.Controls.Add(_hotRepairButton, 3, 1);
         _repairButton.Text = "退出后修复";
@@ -506,73 +505,20 @@ public sealed class MainForm : Form
         _pathBox.Text = !string.IsNullOrWhiteSpace(item.SuggestedCwd)
             ? item.SuggestedCwd
             : PathUtilities.NormalizeDisplayPath(item.CurrentCwd);
-        _hotRepairButton.Enabled = true;
-        _repairButton.Enabled = item.Health != ThreadHealth.Healthy;
+        _hotRepairButton.Enabled = false;
+        _repairButton.Enabled = item.EffectiveHealth != ThreadHealth.Healthy;
         _manualBackupButton.Enabled = true;
     }
 
     private async Task HotRepairSelectedAsync()
     {
-        var item = SelectedThread;
-        if (item is null)
-        {
-            return;
-        }
-
-        var repairMetadata = item.Health != ThreadHealth.Healthy;
-        var targetPath = _pathBox.Text.Trim();
-        if (repairMetadata &&
-            (!PathUtilities.IsAbsoluteWindowsPath(targetPath) ||
-             !Directory.Exists(PathUtilities.NormalizeDisplayPath(targetPath))))
-        {
-            MessageBox.Show(this, "请选择一个真实存在的绝对项目目录。", "目录无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-
-        var operationDescription = repairMetadata
-            ? $"修复数据库与 JSONL 的工作目录，并刷新桌面缓存。\n\n原目录：{item.CurrentCwd}\n新目录：{targetPath}"
-            : "工作目录元数据正常，本次只刷新该任务的 Codex 桌面缓存。";
-        var confirm = MessageBox.Show(this,
-            $"将免退出热修复以下任务：\n\n{item.Title}\n{item.Id}\n\n" +
-            operationDescription + "\n\n" +
-            "操作前会创建 SQLite 在线一致性备份，并备份 WAL/SHM、全局状态和会话 JSONL。\n" +
-            "任务必须未打开、未运行，最终归档状态保持不变。是否继续？",
-            "确认免退出热修复",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2);
-        if (confirm != DialogResult.Yes)
-        {
-            return;
-        }
-
-        SetBusy(true, "正在创建在线备份并热修复所选任务...");
-        try
-        {
-            var result = await _hotRepairService.RepairAsync(
-                item,
-                targetPath,
-                repairMetadata);
-            var modeText = result.Mode == HotRepairMode.MetadataAndCache
-                ? "目录元数据与桌面缓存"
-                : "桌面缓存";
-            MessageBox.Show(this,
-                $"免退出热修复完成。\n\n修复内容：{modeText}\n" +
-                $"最终归档状态：{(result.Archived ? "已归档" : "未归档")}\n" +
-                $"数据库校验：{result.IntegrityResult}\n备份：{result.BackupDirectory}",
-                "热修复成功",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-            await ScanAsync();
-        }
-        catch (Exception error)
-        {
-            MessageBox.Show(this, error.Message, "热修复失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-        finally
-        {
-            SetBusy(false);
-        }
+        await Task.CompletedTask;
+        MessageBox.Show(
+            this,
+            HotRepairService.DisabledReason,
+            "免退出热修复已停用",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
     }
 
     private async Task RepairSelectedAsync()
@@ -759,8 +705,8 @@ public sealed class MainForm : Form
     {
         _progressBar.Visible = busy;
         _scanButton.Enabled = !busy;
-        _hotRepairButton.Enabled = !busy && SelectedThread is not null;
-        _repairButton.Enabled = !busy && SelectedThread?.Health != ThreadHealth.Healthy;
+        _hotRepairButton.Enabled = false;
+        _repairButton.Enabled = !busy && SelectedThread?.EffectiveHealth != ThreadHealth.Healthy;
         _manualBackupButton.Enabled = !busy && SelectedThread is not null;
         _backupManagerButton.Enabled = !busy;
         _requestCloseButton.Enabled = !busy;

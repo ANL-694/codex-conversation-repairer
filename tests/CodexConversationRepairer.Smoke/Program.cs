@@ -34,6 +34,7 @@ try
                 cwd TEXT NOT NULL,
                 rollout_path TEXT NOT NULL,
                 archived INTEGER NOT NULL DEFAULT 0,
+                archived_at INTEGER,
                 cli_version TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL,
                 updated_at_ms INTEGER,
@@ -219,17 +220,67 @@ try
     brokenAgain.DesktopState = await fakeBridge.InspectThreadAsync(threadId);
     Assert(brokenAgain.DisplayTitle == "飞书通知（Codex 侧栏）", "没有优先显示 Codex 侧栏标题");
     Assert(brokenAgain.SearchText.Contains("飞书通知（Codex 侧栏）", StringComparison.Ordinal), "侧栏标题没有进入搜索内容");
+    Assert(brokenAgain.EffectiveHealth == ThreadHealth.Error, "桌面错误状态没有提升为异常");
+    Assert(brokenAgain.HealthLabel == "桌面异常", "桌面错误状态标签不正确");
+    Assert(brokenAgain.DisplayDiagnosis.Contains("红色错误状态", StringComparison.Ordinal), "桌面错误诊断不明确");
     var hotRepairService = new HotRepairService(paths, fakeBridge);
-    var hotResult = await hotRepairService.RepairAsync(brokenAgain, projectPath, repairMetadata: true);
-    Assert(hotResult.Mode == HotRepairMode.MetadataAndCache, "热修复模式不正确");
-    Assert(hotResult.IntegrityResult == "ok", "热修复后数据库完整性校验失败");
-    Assert(File.Exists(Path.Combine(hotResult.BackupDirectory, "repair.json")), "热修复未生成修复清单");
-    Assert(File.Exists(Path.Combine(hotResult.BackupDirectory, "state_5.sqlite")), "热修复未生成一致性数据库备份");
-    Assert(PathUtilities.PathsEqual(SessionMetadataFile.TryReadCwd(rolloutPath), projectPath), "热修复未修复 JSONL cwd");
-    Assert(PathUtilities.PathsEqual((await scanner.ScanAsync()).Single(item => item.Id == threadId).CurrentCwd, projectPath), "热修复未修复数据库 cwd");
-    Assert(fakeBridge.RefreshCount == 1, "热修复没有调用桌面缓存刷新");
+    var hotRepairBlocked = false;
+    try
+    {
+        await hotRepairService.RepairAsync(brokenAgain, projectPath, repairMetadata: true);
+    }
+    catch (NotSupportedException error) when (error.Message.Contains("已停用", StringComparison.Ordinal))
+    {
+        hotRepairBlocked = true;
+    }
+
+    Assert(hotRepairBlocked, "危险的免退出热修复没有被底层阻止");
+
+    var archivedChildPath = Path.Combine(archivedSessionsPath, Path.GetFileName(childRolloutPath));
+    File.Move(childRolloutPath, archivedChildPath);
+    await using (var connection = new SqliteConnection($"Data Source={paths.StateDatabasePath}"))
+    {
+        await connection.OpenAsync();
+        var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE threads
+            SET rollout_path = $rollout_path,
+                archived = 1,
+                archived_at = 1784396973
+            WHERE id = $id
+            """;
+        command.Parameters.AddWithValue("$rollout_path", archivedChildPath);
+        command.Parameters.AddWithValue("$id", childThreadId);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    var incidentRecovery = new IncidentRecoveryService(paths);
+    var recoveryPlan = incidentRecovery.Analyze(manualBackup.Directory, threadId);
+    Assert(recoveryPlan.DescendantCount == 1, "事故恢复没有识别唯一子任务");
+    Assert(recoveryPlan.Candidates.Count == 1, "事故恢复没有识别错误归档记录");
+    var recoveryResult = incidentRecovery.Restore(
+        manualBackup.Directory,
+        threadId,
+        new IncidentRecoverySettings { RequireCodexStopped = false });
+    Assert(recoveryResult.RestoredCount == 1, "事故恢复数量不正确");
+    Assert(recoveryResult.IntegrityResult == "ok", "事故恢复后的 SQLite 完整性校验失败");
+    Assert(File.Exists(childRolloutPath), "事故恢复没有把子任务文件移回 sessions");
+    Assert(!File.Exists(archivedChildPath), "事故恢复后 archived_sessions 仍残留子任务文件");
+    await using (var connection = new SqliteConnection($"Data Source={paths.StateDatabasePath};Mode=ReadOnly"))
+    {
+        await connection.OpenAsync();
+        var command = connection.CreateCommand();
+        command.CommandText = "SELECT rollout_path, archived, archived_at FROM threads WHERE id = $id";
+        command.Parameters.AddWithValue("$id", childThreadId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert(await reader.ReadAsync(), "事故恢复后子任务记录缺失");
+        Assert(PathUtilities.PathsEqual(reader.GetString(0), childRolloutPath), "事故恢复后的 rollout_path 不正确");
+        Assert(reader.GetInt64(1) == 0, "事故恢复后的 archived 不正确");
+        Assert(reader.IsDBNull(2), "事故恢复后的 archived_at 未清空");
+    }
+
     Console.WriteLine("SMOKE_TEST_OK");
-    Console.WriteLine(hotResult.BackupDirectory);
+    Console.WriteLine(recoveryResult.RecoveryBackupDirectory);
     return 0;
 }
 catch (Exception error)
@@ -281,8 +332,6 @@ sealed class FakeDesktopBridge : ICodexDesktopBridge
         _threadId = threadId;
     }
 
-    public int RefreshCount { get; private set; }
-
     public Task<IReadOnlyDictionary<string, DesktopThreadState>> InspectVisibleThreadsAsync(
         CancellationToken cancellationToken = default)
     {
@@ -301,29 +350,6 @@ sealed class FakeDesktopBridge : ICodexDesktopBridge
             string.Equals(threadId, _threadId, StringComparison.OrdinalIgnoreCase)
                 ? CreateState()
                 : null);
-    }
-
-    public Task<DesktopRefreshResult> RefreshThreadAsync(
-        string threadId,
-        bool originalArchived,
-        CancellationToken cancellationToken = default)
-    {
-        RefreshCount++;
-        return Task.FromResult(new DesktopRefreshResult
-        {
-            ModuleUrl = "app://-/assets/test.js",
-            SenderExport = "test",
-            OriginalArchived = originalArchived,
-            FinalDesktopState = CreateState()
-        });
-    }
-
-    public Task SetArchivedStateAsync(
-        string threadId,
-        bool archived,
-        CancellationToken cancellationToken = default)
-    {
-        return Task.CompletedTask;
     }
 
     private DesktopThreadState CreateState()

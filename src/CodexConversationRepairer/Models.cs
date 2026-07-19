@@ -50,7 +50,7 @@ public sealed class ThreadRecord
 
     public string HealthLabel => (Health, DesktopState?.HasCachedError) switch
     {
-        (_, true) => "缓存异常",
+        (_, true) => "桌面异常",
         (ThreadHealth.Error, _) => "异常",
         (ThreadHealth.Warning, _) => "需检查",
         _ => "正常"
@@ -72,7 +72,7 @@ public sealed class ThreadRecord
 
             if (DesktopState?.HasCachedError == true)
             {
-                parts.Add("Codex 桌面缓存显示任务错误，可尝试免退出热修复");
+                parts.Add("Codex 侧栏显示红色错误状态，任务可能无法继续提交消息，请先备份，再使用退出后修复");
             }
 
             return parts.Count == 0 ? Diagnosis : string.Join("；", parts);

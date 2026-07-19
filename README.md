@@ -1,10 +1,16 @@
 # Codex 对话修复器
 
-当前版本：`1.3.0`
+当前版本：`1.3.2`
 
 这是一个面向 Windows Codex Desktop 的本地对话修复工具。它用于处理以下异常：
 
 开源地址：[ANL-694/codex-conversation-repairer](https://github.com/ANL-694/codex-conversation-repairer)
+
+`1.3.2` 停用了存在递归归档风险的免退出热修复，并增加事故恢复模式。恢复模式会等待 ChatGPT 完全退出，只还原事故前备份与当前状态之间被错误归档的后代任务，不整库覆盖，也不回滚事故后其他任务的正常更新。
+
+已在 ChatGPT Desktop `26.715.4045.0` 上完成只读桌面状态探测和真实事故恢复验证。
+
+`1.3.1` 加入了新版 ChatGPT 右侧状态图标检测，但它使用的高层 `archive-conversation` 会递归归档父任务的后代任务，因此该版本已撤回并禁止继续使用。
 
 - `Error submitting message`
 - `failed to start turn: internal error; agent loop died unexpectedly`
@@ -22,27 +28,22 @@
 
 - 默认只扫描，不自动写入；可同时识别可见任务的桌面缓存错误状态。
 - 必须手动选择一个对话和真实项目目录。
-- 免退出热修复只允许未打开、未运行、未加载中的任务。
-- 在线模式使用 SQLite Online Backup 创建一致性数据库快照，再备份 WAL/SHM、全局状态和目标 JSONL。
-- 缓存刷新调用 Codex 自身的 `archive-conversation` / `unarchive-conversation`，并恢复原归档状态。
+- 免退出热修复已在界面和底层服务中同时停用，不再调用任何归档接口刷新缓存。
+- 在线备份仍使用 SQLite Online Backup 创建一致性数据库快照，再备份 WAL/SHM、全局状态和目标 JSONL。
 - 退出后修复仍要求 Codex 完全退出，作为调试接口不可用时的保底模式。
-- 不删除对话，不修改归档状态，不清空历史。
+- 常规扫描、备份和目录修复不修改归档状态；事故恢复模式只还原备份已证明被错误改变的记录。
 - 修复后执行 SQLite 完整性检查，并再次核对数据库和 JSONL 的 `cwd`。
-- “管理历史备份”只列出 `C:\Users\24271\.codex\backups` 的直接子项。
+- “管理历史备份”只列出 `%USERPROFILE%\.codex\backups` 的直接子项。
 - 原始对话 `sessions` 和归档对话 `archived_sessions` 只统计容量，绝不会进入删除列表。
 - 清理操作再次校验路径边界并拒绝重解析点，确认后只移入 Windows 回收站，不做永久删除。
 
 备份默认保存在：
 
-`C:\Users\24271\.codex\backups\conversation-repair-时间-对话ID`
-
-或：
-
-`C:\Users\24271\.codex\backups\conversation-hot-repair-时间-对话ID`
+`%USERPROFILE%\.codex\backups\conversation-repair-时间-对话ID`
 
 手动备份保存在：
 
-`C:\Users\24271\.codex\backups\conversation-manual-backup-时间-对话ID`
+`%USERPROFILE%\.codex\backups\conversation-manual-backup-时间-对话ID`
 
 每个新版备份都包含 `backup.json`，记录对话标题、对话 ID、原始路径、会话大小、SHA-256、数据库校验结果、创建时间和工具版本。
 
@@ -61,13 +62,19 @@
 1. 打开 `Codex对话修复器.exe`。
 2. 列表默认只显示主对话；需要检查代理线程时再勾选“显示子任务”。
 3. 可直接搜索 Codex 侧栏标题、原始标题、对话 ID 或工作目录；Codex 正在运行时优先显示侧栏标题。
-4. 如果只是缓存卡死、红色错误图标或无法发送，先在 Codex 中切换到其他任务，再点击“免退出热修复”。
-5. 如果工作目录异常，检查自动建议的项目目录；热修复会同时更新数据库和 JSONL。
-6. 若提示未找到桌面调试接口，则从系统托盘完全退出 Codex，再点击“退出后修复”。
+4. 如果出现缓存卡死、红色错误图标或无法发送，先点击“备份所选对话”。
+5. 如果工作目录异常，检查自动建议的项目目录，从系统托盘完全退出 ChatGPT，再点击“退出后修复”。
+6. 不要使用 `1.3.1` 的“免退出热修复”；该入口在 `1.3.2` 中始终禁用。
 7. 需要保留当前任务时，点击“备份所选对话”；备份过程不会修改或关闭对话。
 8. 点击“管理历史备份”查看三类容量、打开备份，或把明确不再需要的历史备份移入回收站。
 
-免退出模式依赖当前 Codex 进程开放本机 DevTools 调试端口。现有 Codex++ 安装会负责启动该端口；实际归档、取消归档和缓存刷新仍由 Codex 官方 App Server 执行。
+事故恢复模式仅用于有明确事故前备份的情况。它会逐项校验任务 ID、源文件、目标目录和 SQLite 记录，遇到额外差异会拒绝自动处理。
+
+```powershell
+.\Codex对话修复器.exe `
+  --restore-incident "$env:USERPROFILE\.codex\backups\事故前备份目录" `
+  --root-thread "根任务ID"
+```
 
 ## 源码与测试
 
@@ -86,8 +93,14 @@ dotnet publish .\src\CodexConversationRepairer\CodexConversationRepairer.csproj 
 dotnet run --project .\tests\CodexConversationRepairer.Smoke\CodexConversationRepairer.Smoke.csproj -c Release
 ```
 
-指定一个已空闲的真实任务执行在线回归：
+只读探测一个真实任务与桌面桥接：
 
 ```powershell
 dotnet run --project .\tests\CodexConversationRepairer.LiveSmoke\CodexConversationRepairer.LiveSmoke.csproj -c Release -- 任务ID
+```
+
+只读检查一个可见任务的桌面状态：
+
+```powershell
+dotnet run --project .\tests\CodexConversationRepairer.LiveSmoke\CodexConversationRepairer.LiveSmoke.csproj -c Release -- --inspect 任务ID
 ```

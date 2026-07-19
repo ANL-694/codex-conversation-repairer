@@ -9,7 +9,7 @@
     <RootNamespace>CodexConversationRepairer</RootNamespace>
     <Product>Codex 对话修复器</Product>
     <Description>查找、诊断并安全修复 Codex 本地对话与桌面缓存状态。</Description>
-    <Version>1.3.0</Version>
+    <Version>1.3.2</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <PublishSingleFile>true</PublishSingleFile>
